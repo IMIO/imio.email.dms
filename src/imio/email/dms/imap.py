@@ -39,9 +39,9 @@ class IMAPEmailHandler(object):
         """Disconnect from IMAP server"""
         try:
             self.connection.close()
-        except imaplib.IMAP4.abort:  # connection already dropped by the server
-            pass
-        self.connection.logout()
+            self.connection.logout()
+        except imaplib.IMAP4.abort:  # connection already dropped by the server: only close the socket
+            self.connection.shutdown()
 
     def reset_errors(self):
         """Fetch all messages in error status and put them back in waiting"""
