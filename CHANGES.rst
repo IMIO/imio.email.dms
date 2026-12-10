@@ -18,6 +18,11 @@ Changelog
   [chris-adam]
 - imio.email.parser: Replaced `pytz` by stdlib `zoneinfo` in tests.
   [chris-adam]
+- Fixed a mail imported again at each run when its processing outlasts the imap inactivity timeout.
+  The imap connection is checked before sending to the webservice, the run stops without crashing.
+  [chris-adam]
+- Limited ghostscript pdf compression to 5 minutes, the pdf is kept as is otherwise.
+  [chris-adam]
 
 
 0.29.6 (2026-08-05)
