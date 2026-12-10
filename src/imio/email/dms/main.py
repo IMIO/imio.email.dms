@@ -85,6 +85,8 @@ register_heif_opener()
 HEIF_PATTERN = re.compile(r"\.hei[cf]$", re.I)
 EXIF_ORIENTATION = 0x0112
 MAX_SIZE_ATTACH = 19000000
+# seconds: some pdfs take ghostscript more than an hour, longer than the imap server keeps an idle connection
+GS_TIMEOUT = 300
 
 
 class DmsMetadataError(Exception):
@@ -142,13 +144,13 @@ def compress_pdf(original_pdf_content):
         # -dPDFSETTINGS=/prepress selects output similar to Acrobat Distiller "Prepress Optimized" setting.
         # -dPDFSETTINGS=/default selects output intended to be useful across a wide variety of uses, possibly at the expense of a larger output file.
         gs_command = (
-            f"gs -sDEVICE=pdfwrite -dCompatibilityLevel=1.4 -dPDFSETTINGS=/ebook -dNOPAUSE -dQUIET -dBATCH "
-            f"-sOutputFile={output_temp_file_name} {input_temp_file_name}"
+            f"timeout {GS_TIMEOUT} gs -sDEVICE=pdfwrite -dCompatibilityLevel=1.4 -dPDFSETTINGS=/ebook -dNOPAUSE "
+            f"-dQUIET -dBATCH -sOutputFile={output_temp_file_name} {input_temp_file_name}"
         )
         _, stderr, returncode = runCommand(gs_command)
 
-        if returncode != 0:
-            raise RuntimeError("Ghostscript failed: {}".format("\n".join(stderr)))
+        if returncode != 0:  # 124 when timed out
+            raise RuntimeError("Ghostscript failed (code {}): {}".format(returncode, "\n".join(stderr)))
 
         with open(output_temp_file_name, "rb") as f:
             compressed_pdf_content = f.read()
@@ -262,7 +264,11 @@ def modify_attachments(mail_id, attachments, with_inline=True):
                     dic["modified"] = True
 
         if dic["type"] == "application/pdf":
-            new_content = compress_pdf(dic["content"])
+            try:
+                new_content = compress_pdf(dic["content"])
+            except RuntimeError as e:
+                logger.warning("{}: pdf '{}' kept uncompressed: {}".format(mail_id, dic["filename"], e))
+                new_content = dic["content"]
             new_len = len(new_content)
             if new_len < dic["len"] and float(new_len / dic["len"]) < 0.9:
                 dic["content"] = new_content
@@ -648,6 +654,9 @@ def process_mails():
                 # if 'XDG_SESSION_TYPE=wayland' not in str(pdf_exc):
                 main_file_path = main_file_path.replace(".pdf", ".eml")
                 save_as_eml(main_file_path, message)
+            # fails if the server dropped the connection while processing: a sent mail must be flagged as imported.
+            # FETCH, unlike NOOP, cannot receive expunges that would shift the mail ids
+            handler.connection.fetch(mail_id, "(FLAGS)")
             send_to_ws(config, headers, main_file_path, attachments, mail_id)
             if not dev_mode:
                 handler.mark_mail_as_imported(mail_id)
@@ -659,9 +668,11 @@ def process_mails():
                 Notify(mail, config, parser.headers).exception(mail_id, e)
             except Exception:
                 Notify(mail, config, None).exception(mail_id, e)
+            errors += 1
+            if isinstance(e, imaplib.IMAP4.abort):  # connection lost: no mail can be flagged anymore
+                break
             if not dev_mode:
                 handler.mark_mail_as_error(mail_id)
-            errors += 1
 
     if total:
         logger.info(

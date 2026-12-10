@@ -19,6 +19,7 @@ from unittest.mock import patch
 import configparser
 import copy
 import email
+import imaplib
 import os
 import pillow_heif
 import PyPDF2
@@ -173,6 +174,47 @@ class TestMain(unittest.TestCase):
             self.assertFalse(reader.getIsEncrypted())
             self.assertEqual(reader.getNumPages(), 2)
             self.assertEqual(reader.getDocumentInfo().get("/Producer"), "GPL Ghostscript 10.02.1")
+
+    @patch("imio.email.dms.main.GS_TIMEOUT", 0.01)
+    def test_compress_pdf_timeout(self):
+        with open(os.path.join(TEST_FILES_PATH, "pdf-example-bookmarks-1-2.pdf"), "rb") as pdf:
+            pdf_content = pdf.read()
+        with self.assertRaisesRegex(RuntimeError, "code 124"):
+            compress_pdf(pdf_content)
+
+    @patch("imio.email.dms.main.compress_pdf", side_effect=RuntimeError("Ghostscript failed (code 124)"))
+    def test_modify_attachments_pdf_not_compressed(self, compress):
+        """A pdf that ghostscript cannot compress is kept as is"""
+        name = "04_email_with_pdf_attachment.eml"
+        attachments = Parser(get_eml_message(name), False, name).attachments
+        original = copy.deepcopy(attachments[0])
+        mod_attach = modify_attachments(name, attachments)
+        compress.assert_called_once()
+        self.assertDictEqual(mod_attach[0], original)
+
+    @patch("imio.email.dms.main.dev_mode", False)
+    def test_process_mails_imap_abort(self):
+        """When the server has dropped the idle connection, the mail is not sent and the run stops"""
+        with (
+            patch("sys.argv", ["main.py", "../../config.ini"]),
+            patch("imio.email.dms.main.IMAPEmailHandler") as MockIMAPEmailHandler,
+            patch("imio.email.dms.main.Notify") as MockNotify,
+            patch("imio.email.dms.main.send_to_ws") as send_to_ws,
+            self.assertRaises(SystemExit) as cm,
+        ):
+            mock_handler = MockIMAPEmailHandler.return_value
+            mock_handler.get_waiting_emails.return_value = [
+                MailData("01", get_eml_message("01_email_with_inline_and_annexes.eml")),
+                MailData("02", get_eml_message("02_email_with_inline_annex_eml.eml")),
+            ]
+            mock_handler.connection.fetch.side_effect = imaplib.IMAP4.abort("Disconnected for inactivity.")
+            process_mails()
+        self.assertIsNone(cm.exception.code)
+        send_to_ws.assert_not_called()
+        mock_handler.connection.fetch.assert_called_once_with("01", "(FLAGS)")
+        mock_handler.mark_mail_as_error.assert_not_called()
+        MockNotify.return_value.exception.assert_called_once()
+        mock_handler.disconnect.assert_called_once()
 
     def test_resize_inline_images(self):
         def get_html_part(message):
